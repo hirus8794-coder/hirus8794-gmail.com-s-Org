@@ -156,6 +156,7 @@ export function ProfileScreen({
   useBackHandler(showViewsModal, () => setShowViewsModal(false), 50);
   useBackHandler(editingStatus, () => setEditingStatus(false), 50);
   useBackHandler(editing, () => setEditing(false), 45);
+  useBackHandler(activeTab !== 'posts', () => setActiveTab('posts'), 25);
 
   const loadVideos = async () => {
     setRepostedVideos(getRepostedVideos(currentUser.uid));
@@ -401,7 +402,7 @@ export function ProfileScreen({
   };
 
   const handleDeleteVideo = async (videoId: string) => {
-    await deleteVideoPost(videoId);
+    await deleteVideoPost(videoId, currentUser.uid);
     setMyVideos((prev) => prev.filter((v) => v.id !== videoId));
     onNotify('Video deleted');
   };
@@ -541,16 +542,6 @@ export function ProfileScreen({
                 <span className="px-2 py-0.5 rounded-full bg-[#20D5EC]/15 border border-[#20D5EC]/40 text-[#20D5EC] text-[10px] font-bold">
                   Business
                 </span>
-              )}
-              {!currentUser.isVerified && onOpenCreatorStudio && (
-                <button
-                  type="button"
-                  onClick={onOpenCreatorStudio}
-                  className="px-2 py-0.5 rounded-full bg-[#20D5EC]/10 hover:bg-[#20D5EC]/20 border border-[#20D5EC]/30 text-[#20D5EC] text-[10px] font-bold flex items-center gap-1 cursor-pointer transition-colors"
-                >
-                  <BadgeCheck className="w-3 h-3" />
-                  <span>Get Verified</span>
-                </button>
               )}
               <button
                 type="button"
@@ -878,7 +869,7 @@ export function ProfileScreen({
 
         <div className="pt-4 pb-2 flex justify-center">
           <p className="text-[11px] text-[#A1A1AA]/60 select-none tabular-nums">
-            SL TIKTOK · v2.4.0
+            SL TIKTOK · v2.5.0
           </p>
         </div>
       </div>

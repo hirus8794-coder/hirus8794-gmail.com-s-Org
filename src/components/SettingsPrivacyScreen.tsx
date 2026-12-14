@@ -831,7 +831,7 @@ export function SettingsPrivacyScreen({
               onClick={handleVersionSecretTap}
               className="w-full text-center text-xs text-[#A1A1AA] py-4 tabular-nums select-none cursor-default"
             >
-              SL TIKTOK · v2.4.0
+              SL TIKTOK · v2.5.0
             </button>
           </>
         )}

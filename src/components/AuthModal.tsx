@@ -18,6 +18,7 @@ import {
 import { LanguageCode, UserProfile } from '../types';
 import { TRANSLATIONS } from '../i18n/translations';
 import { PasswordInput } from './PasswordInput';
+import { useBackHandler } from '../utils/backNavigation';
 
 interface AuthModalProps {
   open: boolean;
@@ -76,6 +77,8 @@ export function AuthModal({
     setErrorMsg(null);
     setInfoMsg(null);
   }, [open, initialMode]);
+
+  useBackHandler(open, onClose, 70);
 
   useEffect(() => {
     if (!open) return;

@@ -41,7 +41,12 @@ import {
   saveLocalPayoutRequest,
 } from './localMonetizationService';
 import { computeCommissionBreakdown } from '../utils/monetizationHelpers';
-import { isIdbUrl, saveBlobToIdb } from './indexedDbService';
+import {
+  isIdbUrl,
+  requestPersistentStorage,
+  saveBlobToIdb,
+  saveMediaMirrorForUrl,
+} from './indexedDbService';
 import {
   addLocalComment,
   deleteLocalPublishedVideo,
@@ -53,6 +58,7 @@ import {
   getLocalReactionsMap,
   getLocalSavedVideoIds,
   getLocalSavedVideos,
+  hydrateLocalPublishedVideos,
   LOCAL_COMMENTS_UPDATED_EVENT,
   LOCAL_VIDEOS_UPDATED_EVENT,
   mergeVideoLists,
@@ -411,7 +417,7 @@ async function fetchServerSharedVideos(maxItems = 60, creatorId = ''): Promise<V
 }
 
 export async function fetchForYouFeed(maxItems = 20): Promise<VideoPost[]> {
-  const localPublic = getLocalPublishedVideos().filter((v) => v.visibility === 'PUBLIC');
+  await hydrateLocalPublishedVideos();
   const starter = getStarterFeedReels();
 
   const fetchFirestoreVideos = async (): Promise<VideoPost[]> => {
@@ -449,6 +455,7 @@ export async function fetchForYouFeed(maxItems = 20): Promise<VideoPost[]> {
     fetchFirestoreVideos(),
   ]);
 
+  const localPublic = getLocalPublishedVideos().filter((v) => v.visibility === 'PUBLIC');
   const combinedUserPosts = mergeVideoLists(
     localPublic,
     mergeVideoLists(serverShared, remote)
@@ -2011,6 +2018,7 @@ export function observeNotifications(
 }
 
 export async function fetchMyVideos(uid: string): Promise<VideoPost[]> {
+  await hydrateLocalPublishedVideos();
   const localMine = getLocalPublishedVideos(uid);
   const serverMine = uid ? await fetchServerSharedVideos(40, uid) : [];
   const mergedBase = mergeVideoLists(localMine, serverMine);
@@ -2040,6 +2048,7 @@ export function observeMyVideos(uid: string, onData: (videos: VideoPost[]) => vo
   };
 
   emitMerged();
+  void hydrateLocalPublishedVideos().then(() => emitMerged());
   if (uid) {
     fetchServerSharedVideos(40, uid).then((items) => {
       latestServer = items;
@@ -2137,6 +2146,7 @@ export async function uploadMediaFile(
     throw new Error('Please select a valid video or photo file.');
   }
 
+  void requestPersistentStorage();
   const rawType = (blob.type || '').split(';')[0].trim().toLowerCase();
   const contentType = rawType || 'video/mp4';
 
@@ -2182,6 +2192,8 @@ export async function uploadMediaFile(
       xhr.ontimeout = () => reject(new Error('Upload timed out'));
       xhr.send(blob);
     });
+    // Mirror uploaded file in IndexedDB so it keeps playing even if remote container restarts or goes offline
+    void saveMediaMirrorForUrl(uploadedUrl, blob);
     return uploadedUrl;
   } catch {
     onProgress?.(75);

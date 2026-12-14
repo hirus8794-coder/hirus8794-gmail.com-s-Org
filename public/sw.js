@@ -1,12 +1,12 @@
-const CACHE_NAME = 'sl-tiktok-pwa-v3';
+const CACHE_NAME = 'sl-tiktok-pwa-v4';
 const APP_SHELL = [
   '/',
   '/index.html',
-  '/manifest.json?v=3',
-  '/pwa-192x192.png?v=3',
-  '/pwa-512x512.png?v=3',
-  '/pwa-maskable-512x512.png?v=3',
-  '/apple-touch-icon.png?v=3',
+  '/manifest.json?v=4',
+  '/pwa-192x192.png?v=4',
+  '/pwa-512x512.png?v=4',
+  '/pwa-maskable-512x512.png?v=4',
+  '/apple-touch-icon.png?v=4',
 ];
 
 self.addEventListener('install', (event) => {

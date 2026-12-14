@@ -7,6 +7,7 @@ interface BackHandlerEntry {
 }
 
 let nextHandlerId = 1;
+let sentinelSeq = 1;
 const activeHandlers: BackHandlerEntry[] = [];
 const layerListeners = new Set<() => void>();
 
@@ -46,15 +47,54 @@ export function dispatchTopBackHandler(): boolean {
   return true;
 }
 
-export function syncHistorySentinel(hasActiveAppLayer: boolean): void {
+export function ensureBackHistoryGuard(force = false): void {
   if (typeof window === 'undefined' || !window.history) return;
   try {
-    if (hasActiveAppLayer && !window.history.state?.slNav) {
-      window.history.pushState({ ...(window.history.state || {}), slNav: true }, '');
+    const state = window.history.state as { slNav?: boolean; slGuardSeq?: number } | null;
+    if (force || !state?.slNav) {
+      sentinelSeq += 1;
+      window.history.pushState(
+        { ...(state || {}), slNav: true, slGuardSeq: sentinelSeq },
+        ''
+      );
     }
   } catch {
     // Ignore history API restrictions in sandboxed environments
   }
+}
+
+export function syncHistorySentinel(hasActiveAppLayer: boolean): void {
+  if (hasActiveAppLayer) {
+    ensureBackHistoryGuard(false);
+  }
+}
+
+export type BackPressOutcome = 'handled' | 'confirm_exit' | 'exit';
+
+export function createBackPressCoordinator(exitWindowMs = 2400) {
+  let lastRootPressAt = 0;
+
+  return {
+    handlePress(params: {
+      now?: number;
+      tryStepBack: () => boolean;
+    }): BackPressOutcome {
+      const now = params.now ?? Date.now();
+      if (params.tryStepBack()) {
+        lastRootPressAt = 0;
+        return 'handled';
+      }
+      if (lastRootPressAt > 0 && now - lastRootPressAt <= exitWindowMs) {
+        lastRootPressAt = 0;
+        return 'exit';
+      }
+      lastRootPressAt = now;
+      return 'confirm_exit';
+    },
+    reset(): void {
+      lastRootPressAt = 0;
+    },
+  };
 }
 
 export function useBackHandler(active: boolean, onBack: () => void, priority = 10): void {

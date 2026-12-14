@@ -36,11 +36,20 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { AuthModal } from './components/AuthModal';
 import { GuestActionType, requiresAuthenticatedUser } from './utils/feedHelpers';
 import {
+  createBackPressCoordinator,
   dispatchTopBackHandler,
+  ensureBackHistoryGuard,
   getActiveBackHandlerCount,
   subscribeBackLayerChanges,
   syncHistorySentinel,
 } from './utils/backNavigation';
+import { requestPersistentStorage } from './services/indexedDbService';
+import {
+  claimGuestVideosForUser,
+  getDeletedVideoIds,
+  hydrateLocalPublishedVideos,
+  LOCAL_VIDEOS_UPDATED_EVENT,
+} from './services/localVideoService';
 import { useResolvedMediaUrl } from './hooks/useResolvedMediaUrl';
 import { VideoFeedScreen } from './components/VideoFeedScreen';
 import { DiscoverScreen } from './components/DiscoverScreen';
@@ -104,7 +113,9 @@ export default function App() {
   const maintenanceTapRef = useRef<{ count: number; lastTap: number }>({ count: 0, lastTap: 0 });
   const verifyingPaymentRef = useRef<string | null>(null);
   const navBackStackRef = useRef<Array<{ tab: MainTab; selectedVideoId: string | null }>>([]);
-  const backExitTimeRef = useRef<number>(0);
+  const backCoordinatorRef = useRef(createBackPressCoordinator(2400));
+  const languageRef = useRef<LanguageCode>(language);
+  languageRef.current = language;
   const appStateRef = useRef({
     activeTab: 'home' as MainTab,
     selectedVideoId: null as string | null,
@@ -135,6 +146,7 @@ export default function App() {
       stack.push({ tab, selectedVideoId: vidId });
       if (stack.length > 25) stack.shift();
     }
+    ensureBackHistoryGuard(true);
   };
 
   const computeHasActiveLayer = () => {
@@ -220,6 +232,7 @@ export default function App() {
   };
 
   const handleAuthSuccess = (profile: UserProfile) => {
+    claimGuestVideosForUser(profile.uid);
     setCurrentUser(profile);
     const targetTab = authModalState.pendingTab;
     setAuthModalState({ open: false, mode: 'signin', reason: null, pendingTab: null });
@@ -234,10 +247,76 @@ export default function App() {
 
   useEffect(() => {
     initThemeOnBoot();
+    void requestPersistentStorage();
+    void hydrateLocalPublishedVideos();
+    ensureBackHistoryGuard(false);
+
     const unsubConfig = observePlatformConfig(setPlatformConfig);
     const unsubLayers = subscribeBackLayerChanges(() => {
       syncHistorySentinel(computeHasActiveLayer());
     });
+
+    const syncDeletedLocalPosts = () => {
+      const deleted = getDeletedVideoIds();
+      if (deleted.size === 0) return;
+      setRecentlyPublishedPosts((prev) => prev.filter((p) => !deleted.has(p.id)));
+    };
+    window.addEventListener(LOCAL_VIDEOS_UPDATED_EVENT, syncDeletedLocalPosts);
+
+    const tryStepBack = (): boolean => {
+      if (dispatchTopBackHandler()) {
+        return true;
+      }
+
+      const s = appStateRef.current;
+      if (s.authModalOpen) {
+        setAuthModalState((prev) => ({ ...prev, open: false, pendingTab: null }));
+        return true;
+      }
+      if (s.ownerAdminOpen) {
+        setOwnerAdminOpen(false);
+        return true;
+      }
+      if (s.creatorStudioOpen) {
+        setCreatorStudioOpen(false);
+        return true;
+      }
+      if (s.withdrawOpen) {
+        setWithdrawOpen(false);
+        return true;
+      }
+      if (s.rechargeOpen) {
+        setRechargeOpen(false);
+        return true;
+      }
+      if (s.sideMenuOpen) {
+        setSideMenuOpen(false);
+        return true;
+      }
+      if (s.liveOpen) {
+        setLiveState(null);
+        return true;
+      }
+      if (s.searchPageOpen) {
+        setSearchPageOpen(false);
+        return true;
+      }
+
+      const prevSnap = navBackStackRef.current.pop();
+      if (prevSnap) {
+        setSelectedVideoId(prevSnap.selectedVideoId);
+        setActiveTab(prevSnap.tab);
+        return true;
+      }
+
+      if (s.activeTab !== 'home' || s.selectedVideoId !== null) {
+        setSelectedVideoId(null);
+        setActiveTab('home');
+        return true;
+      }
+
+      return false;
+    };
 
     const handlePopState = () => {
       if (window.location.pathname === '/owner-vault') {
@@ -245,74 +324,73 @@ export default function App() {
         return;
       }
 
-      if (dispatchTopBackHandler()) {
-        window.setTimeout(() => syncHistorySentinel(computeHasActiveLayer()), 0);
+      const outcome = backCoordinatorRef.current.handlePress({ tryStepBack });
+      if (outcome === 'handled') {
+        window.setTimeout(() => {
+          if (computeHasActiveLayer()) {
+            ensureBackHistoryGuard(true);
+          }
+        }, 0);
         return;
       }
 
-      const s = appStateRef.current;
-      if (s.authModalOpen) {
-        setAuthModalState((prev) => ({ ...prev, open: false, pendingTab: null }));
-        return;
-      }
-      if (s.ownerAdminOpen) {
-        setOwnerAdminOpen(false);
-        return;
-      }
-      if (s.creatorStudioOpen) {
-        setCreatorStudioOpen(false);
-        return;
-      }
-      if (s.withdrawOpen) {
-        setWithdrawOpen(false);
-        return;
-      }
-      if (s.rechargeOpen) {
-        setRechargeOpen(false);
-        return;
-      }
-      if (s.sideMenuOpen) {
-        setSideMenuOpen(false);
-        return;
-      }
-      if (s.liveOpen) {
-        setLiveState(null);
-        return;
-      }
-      if (s.searchPageOpen) {
-        setSearchPageOpen(false);
-        return;
-      }
-
-      const prevSnap = navBackStackRef.current.pop();
-      if (prevSnap) {
-        setSelectedVideoId(prevSnap.selectedVideoId);
-        setActiveTab(prevSnap.tab);
-        return;
-      }
-
-      if (s.activeTab !== 'home' || s.selectedVideoId !== null) {
-        setSelectedVideoId(null);
-        setActiveTab('home');
-        return;
-      }
-
-      const now = Date.now();
-      if (now - backExitTimeRef.current > 2200) {
-        backExitTimeRef.current = now;
-        try {
-          window.history.pushState({ slNav: true }, '');
-        } catch {
-          // Ignore
-        }
-        showToast(language === 'si' ? 'App එකෙන් පිටවීමට නැවත Back ඔබන්න' : 'Press Back again to exit SL TIKTOK');
+      if (outcome === 'confirm_exit') {
+        ensureBackHistoryGuard(true);
+        showToast(
+          languageRef.current === 'si'
+            ? 'App එකෙන් පිටවීමට නැවත Back ඔබන්න'
+            : 'Press Back again to exit SL TIKTOK'
+        );
       }
     };
     window.addEventListener('popstate', handlePopState);
 
+    // Native Capacitor hardware Back button listener (prevents exiting APK in one press)
+    const capApp = (
+      window as unknown as {
+        Capacitor?: {
+          Plugins?: {
+            App?: {
+              addListener?: (
+                event: string,
+                cb: () => void
+              ) => Promise<{ remove: () => Promise<void> }> | { remove: () => void };
+              exitApp?: () => Promise<void> | void;
+            };
+          };
+        };
+      }
+    ).Capacitor?.Plugins?.App;
+
+    let capBackHandle: { remove: () => Promise<void> | void } | null = null;
+    if (capApp?.addListener) {
+      const maybePromise = capApp.addListener('backButton', () => {
+        const outcome = backCoordinatorRef.current.handlePress({ tryStepBack });
+        if (outcome === 'confirm_exit') {
+          showToast(
+            languageRef.current === 'si'
+              ? 'App එකෙන් පිටවීමට නැවත Back ඔබන්න'
+              : 'Press Back again to exit SL TIKTOK'
+          );
+        } else if (outcome === 'exit') {
+          void capApp.exitApp?.();
+        }
+      });
+      if (maybePromise && typeof (maybePromise as Promise<{ remove: () => Promise<void> }>).then === 'function') {
+        void (maybePromise as Promise<{ remove: () => Promise<void> }>).then((h) => {
+          capBackHandle = h;
+        });
+      } else if (maybePromise && typeof (maybePromise as { remove: () => void }).remove === 'function') {
+        capBackHandle = maybePromise as { remove: () => void };
+      }
+    }
+
     const syncLocalSession = () => {
       if (!auth.currentUser) {
         const local = getLocalSessionUser();
+        if (local?.profile?.uid) {
+          claimGuestVideosForUser(local.profile.uid);
+        }
         setCurrentUser(local ? local.profile : null);
       }
     };
@@ -327,6 +405,9 @@ export default function App() {
       if (!fbUser) {
         setUnverifiedFirebaseUser(null);
         const local = getLocalSessionUser();
+        if (local?.profile?.uid) {
+          claimGuestVideosForUser(local.profile.uid);
+        }
         setCurrentUser(local ? local.profile : null);
         setAuthReady(true);
         return;
@@ -335,6 +416,7 @@ export default function App() {
         const local = getLocalSessionUser();
         if (local && local.email === (fbUser.email || '').trim().toLowerCase()) {
           setUnverifiedFirebaseUser(null);
+          claimGuestVideosForUser(local.profile.uid);
           setCurrentUser(local.profile);
           setAuthReady(true);
           return;
@@ -347,6 +429,7 @@ export default function App() {
       setUnverifiedFirebaseUser(null);
       try {
         const profile = await ensureUserProfile(fbUser, language);
+        claimGuestVideosForUser(profile.uid);
         setCurrentUser(profile);
         unsubProfile = observeUserProfile(fbUser.uid, (liveProfile) => {
           if (liveProfile) {
@@ -361,8 +444,16 @@ export default function App() {
     return () => {
       unsubConfig();
       unsubLayers();
+      window.removeEventListener(LOCAL_VIDEOS_UPDATED_EVENT, syncDeletedLocalPosts);
       window.removeEventListener('popstate', handlePopState);
       window.removeEventListener(LOCAL_AUTH_UPDATED_EVENT, syncLocalSession);
+      if (capBackHandle) {
+        try {
+          void capBackHandle.remove();
+        } catch {
+          // Ignore listener removal error
+        }
+      }
       if (unsubProfile) unsubProfile();
       unsubAuth();
     };
@@ -795,7 +886,7 @@ export default function App() {
               onClick={handleMaintenanceVersionTap}
               className="text-[11px] text-[#71717A] select-none cursor-default"
             >
-              SL TIKTOK · v2.4.0
+              SL TIKTOK · v2.5.0
             </button>
           </div>
         </div>

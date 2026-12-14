@@ -52,7 +52,12 @@ import {
   toggleReaction,
   toggleSaveVideo,
 } from '../services/firestoreService';
-import { getLocalPublishedVideos } from '../services/localVideoService';
+import {
+  getDeletedVideoIds,
+  getLocalPublishedVideos,
+  hydrateLocalPublishedVideos,
+  LOCAL_VIDEOS_UPDATED_EVENT,
+} from '../services/localVideoService';
 import { CommentItem, LanguageCode, MusicTrack, UserProfile, VideoPost } from '../types';
 import { TRANSLATIONS } from '../i18n/translations';
 import { TemplatePlayer } from './TemplatePlayer';
@@ -86,7 +91,7 @@ import {
 import { mergeFeedVideosPreservingExisting } from '../utils/feedHelpers';
 import { BackgroundUploadJob } from '../utils/uploadQueueHelpers';
 import { UploadProgressCircle } from './UploadProgressCircle';
-import { resolveIdbUrl } from '../services/indexedDbService';
+import { resolveIdbUrl, resolveMediaFallback } from '../services/indexedDbService';
 import { useResolvedMediaUrl } from '../hooks/useResolvedMediaUrl';
 import { useBackHandler } from '../utils/backNavigation';
 
@@ -178,6 +183,7 @@ export function VideoFeedScreen({
   useBackHandler(Boolean(profileModalPost), () => setProfileModalPost(null), 45);
   useBackHandler(Boolean(soundModalPost), () => setSoundModalPost(null), 45);
   useBackHandler(topSearch.trim().length > 0, () => setTopSearch(''), 20);
+  useBackHandler(feedTab === 'following', () => setFeedTab('forYou'), 18);
 
   useEffect(() => {
     return observePlatformConfig((cfg) => setAdsGlobalEnabled(cfg.adsGlobalEnabled));
@@ -249,18 +255,33 @@ export function VideoFeedScreen({
 
   useEffect(() => {
     const syncPrefs = () => setFilteredKeywords(getFilteredKeywords());
+    const syncLocalVideos = () => {
+      const deleted = getDeletedVideoIds();
+      const localPublic = getLocalPublishedVideos().filter((v) => v.visibility === 'PUBLIC');
+      setVideos((prev) =>
+        mergeFeedVideosPreservingExisting({
+          injectedPosts: [...injectedPosts, ...localPublic],
+          fetchedPosts: [],
+          existingPosts: prev.filter((p) => !deleted.has(p.id) && p.status !== 'REMOVED'),
+          allowExistingFallback: true,
+        })
+      );
+    };
     const handleRefresh = () => {
       setVideos((prev) => [...prev].sort(() => Math.random() - 0.5));
       setActiveIndex(0);
       if (containerRef.current) containerRef.current.scrollTop = 0;
     };
+    void hydrateLocalPublishedVideos().then(() => syncLocalVideos());
     window.addEventListener(PREFS_UPDATED_EVENT, syncPrefs);
     window.addEventListener(FEED_REFRESH_EVENT, handleRefresh);
+    window.addEventListener(LOCAL_VIDEOS_UPDATED_EVENT, syncLocalVideos);
     return () => {
       window.removeEventListener(PREFS_UPDATED_EVENT, syncPrefs);
       window.removeEventListener(FEED_REFRESH_EVENT, handleRefresh);
+      window.removeEventListener(LOCAL_VIDEOS_UPDATED_EVENT, syncLocalVideos);
     };
-  }, []);
+  }, [injectedPosts]);
 
   const filteredVideos = useMemo(() => {
     const base = videos.filter((v) => {
@@ -1179,10 +1200,16 @@ function ReelCard({
   const hasSlides = Boolean(post.slideUrls && post.slideUrls.length > 0);
   const isKineticReel = !hasSlides && (post.videoUrl.startsWith('reel://') || !post.videoUrl);
   const resolvedVideoUrl = useResolvedMediaUrl(isKineticReel ? '' : post.videoUrl);
+  const [fallbackVideoUrl, setFallbackVideoUrl] = useState<string>('');
+  const effectiveVideoUrl = fallbackVideoUrl || resolvedVideoUrl;
   const resolvedThumbUrl = useResolvedMediaUrl(post.thumbnailUrl || STARTER_VISUALS.colombo);
   const resolvedSoundUrl = useResolvedMediaUrl(post.soundUrl);
   const resolvedCreatorAvatarUrl = useResolvedMediaUrl(post.creatorAvatarUrl || STARTER_VISUALS.avatar);
   const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setFallbackVideoUrl('');
+  }, [post.id, post.videoUrl]);
 
   const [longPressMenuOpen, setLongPressMenuOpen] = useState(false);
   const [speedPickerOpen, setSpeedPickerOpen] = useState(false);
@@ -1444,13 +1471,20 @@ function ReelCard({
               <span className="font-display text-2xl font-bold text-white/80">@{post.creatorUsername}</span>
             </div>
           )
-        ) : resolvedVideoUrl ? (
+        ) : effectiveVideoUrl ? (
           <video
             ref={videoRef}
-            src={resolvedVideoUrl}
+            src={effectiveVideoUrl}
             poster={resolvedThumbUrl || undefined}
             autoPlay={isActive && !paused}
             loop={!autoScrollOn}
+            onError={() => {
+              if (!fallbackVideoUrl && post.videoUrl) {
+                void resolveMediaFallback(post.videoUrl).then((alt) => {
+                  if (alt) setFallbackVideoUrl(alt);
+                });
+              }
+            }}
             onCanPlay={() => {
               if (isActive && !paused) {
                 videoRef.current?.play().catch(() => {});

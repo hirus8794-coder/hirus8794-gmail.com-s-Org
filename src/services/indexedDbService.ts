@@ -1,6 +1,9 @@
+import { VideoPost } from '../types';
+
 const DB_NAME = 'sltiktok_media_db_v1';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_NAME = 'media_blobs';
+const VIDEOS_STORE_NAME = 'published_videos';
 const IDB_PREFIX = 'idb://';
 const WALLPAPER_KEY_PREFIX = 'sltiktok_inbox_bg_v1_';
 
@@ -15,6 +18,29 @@ interface StoredBlobEntry {
 
 const resolvedUrlCache = new Map<string, string>();
 let dbPromise: Promise<IDBDatabase> | null = null;
+let persistenceRequested = false;
+
+export async function requestPersistentStorage(): Promise<boolean> {
+  if (persistenceRequested) return true;
+  persistenceRequested = true;
+  try {
+    if (typeof navigator !== 'undefined' && navigator.storage?.persist) {
+      return await navigator.storage.persist();
+    }
+  } catch {
+    // Ignore storage API restrictions
+  }
+  return false;
+}
+
+function hashUrlKey(url: string): string {
+  let hash = 2166136261;
+  for (let i = 0; i < url.length; i += 1) {
+    hash ^= url.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `mirror_${(hash >>> 0).toString(36)}_${url.length}`;
+}
 
 function openMediaDb(): Promise<IDBDatabase> {
   if (typeof indexedDB === 'undefined') {
@@ -28,6 +54,9 @@ function openMediaDb(): Promise<IDBDatabase> {
       const db = req.result;
       if (!db.objectStoreNames.contains(STORE_NAME)) {
         db.createObjectStore(STORE_NAME, { keyPath: 'key' });
+      }
+      if (!db.objectStoreNames.contains(VIDEOS_STORE_NAME)) {
+        db.createObjectStore(VIDEOS_STORE_NAME, { keyPath: 'id' });
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -54,6 +83,7 @@ export async function saveBlobToIdb(
   blob: Blob,
   fixedKey?: string
 ): Promise<string> {
+  void requestPersistentStorage();
   const key =
     fixedKey ||
     `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
@@ -87,6 +117,16 @@ export async function saveBlobToIdb(
   }
 }
 
+export async function saveMediaMirrorForUrl(remoteUrl: string, blob: Blob): Promise<void> {
+  if (!remoteUrl || remoteUrl.startsWith('blob:') || isIdbUrl(remoteUrl)) return;
+  if (!blob || blob.size === 0 || blob.size > 150 * 1024 * 1024) return;
+  try {
+    await saveBlobToIdb('mirror', blob, hashUrlKey(remoteUrl));
+  } catch {
+    // Non-blocking mirror backup failure
+  }
+}
+
 export async function resolveIdbUrl(url?: string | null): Promise<string> {
   if (!url) return '';
   if (!isIdbUrl(url)) return url;
@@ -113,14 +153,25 @@ export async function resolveIdbUrl(url?: string | null): Promise<string> {
   }
 }
 
+export async function resolveMediaFallback(rawUrl?: string | null): Promise<string> {
+  if (!rawUrl) return '';
+  if (isIdbUrl(rawUrl)) {
+    return await resolveIdbUrl(rawUrl);
+  }
+  const mirrorUrl = `${IDB_PREFIX}${hashUrlKey(rawUrl)}`;
+  const resolved = await resolveIdbUrl(mirrorUrl);
+  return resolved || '';
+}
+
 export async function deleteIdbUrl(url?: string | null): Promise<void> {
-  if (!isIdbUrl(url) || !url) return;
-  const key = url.slice(IDB_PREFIX.length);
-  const cached = resolvedUrlCache.get(url);
+  if (!url) return;
+  const targetIdbUrl = isIdbUrl(url) ? url : `${IDB_PREFIX}${hashUrlKey(url)}`;
+  const key = targetIdbUrl.slice(IDB_PREFIX.length);
+  const cached = resolvedUrlCache.get(targetIdbUrl);
   if (cached && cached.startsWith('blob:')) {
     URL.revokeObjectURL(cached);
   }
-  resolvedUrlCache.delete(url);
+  resolvedUrlCache.delete(targetIdbUrl);
   try {
     const db = await openMediaDb();
     await new Promise<void>((resolve) => {
@@ -131,6 +182,55 @@ export async function deleteIdbUrl(url?: string | null): Promise<void> {
     });
   } catch {
     // Ignore cleanup errors
+  }
+}
+
+export async function savePublishedVideoToIdb(post: VideoPost): Promise<void> {
+  if (!post?.id) return;
+  void requestPersistentStorage();
+  try {
+    const db = await openMediaDb();
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(VIDEOS_STORE_NAME, 'readwrite');
+      const cleanPost: VideoPost = {
+        ...post,
+        createdAt: null,
+      };
+      tx.objectStore(VIDEOS_STORE_NAME).put(cleanPost);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // Ignore IDB write error
+  }
+}
+
+export async function getAllPublishedVideosFromIdb(): Promise<VideoPost[]> {
+  try {
+    const db = await openMediaDb();
+    return await new Promise<VideoPost[]>((resolve) => {
+      const tx = db.transaction(VIDEOS_STORE_NAME, 'readonly');
+      const req = tx.objectStore(VIDEOS_STORE_NAME).getAll();
+      req.onsuccess = () => resolve((req.result as VideoPost[]) || []);
+      req.onerror = () => resolve([]);
+    });
+  } catch {
+    return [];
+  }
+}
+
+export async function deletePublishedVideoFromIdb(videoId: string): Promise<void> {
+  if (!videoId) return;
+  try {
+    const db = await openMediaDb();
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(VIDEOS_STORE_NAME, 'readwrite');
+      tx.objectStore(VIDEOS_STORE_NAME).delete(videoId);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // Ignore IDB delete error
   }
 }
 

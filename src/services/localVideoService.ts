@@ -1,14 +1,23 @@
 import { CommentItem, VideoPost } from '../types';
-import { deleteIdbUrl, isIdbUrl } from './indexedDbService';
+import {
+  deleteIdbUrl,
+  deletePublishedVideoFromIdb,
+  getAllPublishedVideosFromIdb,
+  isIdbUrl,
+  requestPersistentStorage,
+  savePublishedVideoToIdb,
+} from './indexedDbService';
 
 const LOCAL_VIDEOS_KEY = 'sltiktok_local_videos_v1';
+const DELETED_VIDEOS_KEY = 'sltiktok_deleted_videos_v1';
 export const LOCAL_VIDEOS_UPDATED_EVENT = 'sltiktok_local_videos_updated';
 export const LOCAL_SAVED_UPDATED_EVENT = 'sltiktok_local_saved_updated';
 export const LOCAL_LIKED_UPDATED_EVENT = 'sltiktok_local_liked_updated';
 export const LOCAL_COMMENTS_UPDATED_EVENT = 'sltiktok_local_comments_updated';
 
-// Session-only cache for blob: URLs so large/offline videos play during this session
+// In-memory cache synchronized with IndexedDB + localStorage so videos stay permanently until explicitly deleted
 const sessionVideosMap = new Map<string, VideoPost>();
+let idbHydrationPromise: Promise<void> | null = null;
 
 function readJson<T>(key: string, fallback: T): T {
   try {
@@ -24,50 +33,143 @@ function writeJson(key: string, value: unknown): void {
   try {
     localStorage.setItem(key, JSON.stringify(value));
   } catch {
-    // Ignore storage quota errors
+    // IndexedDB retains complete data even if localStorage quota is full
   }
 }
 
-export function saveLocalPublishedVideo(post: VideoPost): void {
-  sessionVideosMap.set(post.id, post);
+export function getDeletedVideoIds(): Set<string> {
+  return new Set(readJson<string[]>(DELETED_VIDEOS_KEY, []));
+}
 
-  // Persist server URLs, data URLs, reel://, and persistent idb:// references across reloads
-  if (!post.videoUrl.startsWith('blob:')) {
-    const existing = readJson<VideoPost[]>(LOCAL_VIDEOS_KEY, []).filter((v) => v.id !== post.id);
-    existing.unshift(post);
-    writeJson(LOCAL_VIDEOS_KEY, existing.slice(0, 60));
+function markVideoDeletedLocally(videoId: string): void {
+  if (!videoId) return;
+  const set = getDeletedVideoIds();
+  set.add(videoId);
+  writeJson(DELETED_VIDEOS_KEY, Array.from(set).slice(-500));
+}
+
+function unmarkVideoDeletedLocally(videoId: string): void {
+  if (!videoId) return;
+  const arr = readJson<string[]>(DELETED_VIDEOS_KEY, []);
+  if (!arr.includes(videoId)) return;
+  writeJson(
+    DELETED_VIDEOS_KEY,
+    arr.filter((id) => id !== videoId)
+  );
+}
+
+export async function hydrateLocalPublishedVideos(): Promise<void> {
+  if (idbHydrationPromise) return idbHydrationPromise;
+  idbHydrationPromise = (async () => {
+    void requestPersistentStorage();
+    const deleted = getDeletedVideoIds();
+    const fromIdb = await getAllPublishedVideosFromIdb();
+    const fromStorage = readJson<VideoPost[]>(LOCAL_VIDEOS_KEY, []);
+    let changed = false;
+
+    for (const post of [...fromStorage, ...fromIdb]) {
+      if (!post?.id || deleted.has(post.id) || post.status === 'REMOVED') continue;
+      if (!sessionVideosMap.has(post.id)) {
+        sessionVideosMap.set(post.id, post);
+        changed = true;
+      }
+    }
+
+    // Backfill any localStorage-only posts into IndexedDB for long-term durability
+    for (const post of fromStorage) {
+      if (post?.id && !deleted.has(post.id) && post.status !== 'REMOVED' && !post.videoUrl.startsWith('blob:')) {
+        void savePublishedVideoToIdb(post);
+      }
+    }
+
+    if (changed) {
+      window.dispatchEvent(new CustomEvent(LOCAL_VIDEOS_UPDATED_EVENT));
+    }
+  })();
+  return idbHydrationPromise;
+}
+
+export function saveLocalPublishedVideo(post: VideoPost): void {
+  void requestPersistentStorage();
+  unmarkVideoDeletedLocally(post.id);
+  const durablePost: VideoPost = {
+    ...post,
+    status: 'ACTIVE',
+  };
+  sessionVideosMap.set(durablePost.id, durablePost);
+
+  // Persist server URLs, data URLs, reel://, and persistent idb:// references across reloads without arbitrary 60-item pruning
+  if (!durablePost.videoUrl.startsWith('blob:')) {
+    const existing = readJson<VideoPost[]>(LOCAL_VIDEOS_KEY, []).filter((v) => v.id !== durablePost.id);
+    existing.unshift(durablePost);
+    writeJson(LOCAL_VIDEOS_KEY, existing);
+    void savePublishedVideoToIdb(durablePost);
   }
 
   window.dispatchEvent(new CustomEvent(LOCAL_VIDEOS_UPDATED_EVENT));
 }
 
 export function deleteLocalPublishedVideo(videoId: string): void {
+  markVideoDeletedLocally(videoId);
   const cached = sessionVideosMap.get(videoId);
   if (cached) {
-    if (isIdbUrl(cached.videoUrl)) void deleteIdbUrl(cached.videoUrl);
+    if (cached.videoUrl && !cached.videoUrl.startsWith('blob:')) void deleteIdbUrl(cached.videoUrl);
     if (isIdbUrl(cached.thumbnailUrl)) void deleteIdbUrl(cached.thumbnailUrl);
   }
   sessionVideosMap.delete(videoId);
   const existing = readJson<VideoPost[]>(LOCAL_VIDEOS_KEY, []);
   const target = existing.find((v) => v.id === videoId);
   if (target) {
-    if (isIdbUrl(target.videoUrl)) void deleteIdbUrl(target.videoUrl);
+    if (target.videoUrl && !target.videoUrl.startsWith('blob:')) void deleteIdbUrl(target.videoUrl);
     if (isIdbUrl(target.thumbnailUrl)) void deleteIdbUrl(target.thumbnailUrl);
   }
   const next = existing.filter((v) => v.id !== videoId);
   if (next.length !== existing.length) {
     writeJson(LOCAL_VIDEOS_KEY, next);
   }
+  void deletePublishedVideoFromIdb(videoId);
   window.dispatchEvent(new CustomEvent(LOCAL_VIDEOS_UPDATED_EVENT));
 }
 
+export function claimGuestVideosForUser(targetUid: string): void {
+  if (!targetUid || targetUid.startsWith('local_guest_')) return;
+  const deleted = getDeletedVideoIds();
+  let changed = false;
+
+  const migratePost = (post: VideoPost): VideoPost => {
+    if (post.creatorId && post.creatorId.startsWith('local_guest_') && post.creatorId !== targetUid) {
+      changed = true;
+      const updated = { ...post, creatorId: targetUid };
+      void savePublishedVideoToIdb(updated);
+      return updated;
+    }
+    return post;
+  };
+
+  for (const [id, post] of sessionVideosMap.entries()) {
+    if (!deleted.has(id)) {
+      sessionVideosMap.set(id, migratePost(post));
+    }
+  }
+
+  const stored = readJson<VideoPost[]>(LOCAL_VIDEOS_KEY, []);
+  const migratedStored = stored.map((p) => (deleted.has(p.id) ? p : migratePost(p)));
+  if (changed) {
+    writeJson(LOCAL_VIDEOS_KEY, migratedStored);
+    window.dispatchEvent(new CustomEvent(LOCAL_VIDEOS_UPDATED_EVENT));
+  }
+}
+
 export function getLocalPublishedVideos(creatorId?: string): VideoPost[] {
+  const deleted = getDeletedVideoIds();
   const map = new Map<string, VideoPost>();
   for (const post of sessionVideosMap.values()) {
-    map.set(post.id, post);
+    if (!deleted.has(post.id)) {
+      map.set(post.id, post);
+    }
   }
   for (const post of readJson<VideoPost[]>(LOCAL_VIDEOS_KEY, [])) {
-    if (!map.has(post.id)) {
+    if (!deleted.has(post.id) && !map.has(post.id)) {
       map.set(post.id, post);
     }
   }
@@ -79,10 +181,11 @@ export function getLocalPublishedVideos(creatorId?: string): VideoPost[] {
 }
 
 export function mergeVideoLists(primary: VideoPost[], secondary: VideoPost[]): VideoPost[] {
+  const deleted = getDeletedVideoIds();
   const seen = new Set<string>();
   const merged: VideoPost[] = [];
   for (const v of [...primary, ...secondary]) {
-    if (!v || !v.id || seen.has(v.id)) continue;
+    if (!v || !v.id || seen.has(v.id) || deleted.has(v.id) || v.status === 'REMOVED') continue;
     seen.add(v.id);
     merged.push(v);
   }
@@ -108,7 +211,7 @@ export function toggleLocalSavedVideo(uid: string, post: VideoPost): boolean {
   const exists = current.some((v) => v.id === post.id);
   const next = exists
     ? current.filter((v) => v.id !== post.id)
-    : [post, ...current.filter((v) => v.id !== post.id)].slice(0, 60);
+    : [post, ...current.filter((v) => v.id !== post.id)];
   writeJson(key, next);
   window.dispatchEvent(new CustomEvent(LOCAL_SAVED_UPDATED_EVENT));
   return !exists;
@@ -119,7 +222,7 @@ export function setLocalSavedVideo(uid: string, post: VideoPost, saved: boolean)
   const key = `sltiktok_local_saved_v1_${uid}`;
   const current = readJson<VideoPost[]>(key, []);
   const next = saved
-    ? [post, ...current.filter((v) => v.id !== post.id)].slice(0, 60)
+    ? [post, ...current.filter((v) => v.id !== post.id)]
     : current.filter((v) => v.id !== post.id);
   writeJson(key, next);
   window.dispatchEvent(new CustomEvent(LOCAL_SAVED_UPDATED_EVENT));
@@ -153,7 +256,7 @@ export function setLocalReaction(
   const liked = readJson<VideoPost[]>(likedKey, []);
   const nextLiked =
     reaction === 'LIKE'
-      ? [post, ...liked.filter((v) => v.id !== post.id)].slice(0, 60)
+      ? [post, ...liked.filter((v) => v.id !== post.id)]
       : liked.filter((v) => v.id !== post.id);
   writeJson(likedKey, nextLiked);
   window.dispatchEvent(new CustomEvent(LOCAL_LIKED_UPDATED_EVENT));

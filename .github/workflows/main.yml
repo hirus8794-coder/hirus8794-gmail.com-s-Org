@@ -33,7 +33,7 @@ jobs:
         run: npm run build
 
       - name: Install Capacitor
-        run: npm install --legacy-peer-deps --no-audit --no-fund --no-save @capacitor/core@^8 @capacitor/cli@^8 @capacitor/android@^8
+        run: npm install --legacy-peer-deps --no-audit --no-fund --no-save @capacitor/core@^8 @capacitor/cli@^8 @capacitor/android@^8 @capacitor/app@^8
 
       - name: Create Capacitor config
         run: |
@@ -62,7 +62,7 @@ jobs:
           fi
           npx cap sync android
 
-      - name: Configure Android permissions and app icons
+      - name: Configure Android permissions, version, and app icons
         run: |
           node -e '
             const fs = require("fs");
@@ -90,6 +90,15 @@ jobs:
             }
 
             fs.writeFileSync(manifestPath, manifest, "utf8");
+
+            const gradlePath = path.join("android", "app", "build.gradle");
+            if (fs.existsSync(gradlePath)) {
+              const runNum = Math.max(2, Number(process.env.GITHUB_RUN_NUMBER || 2));
+              let gradle = fs.readFileSync(gradlePath, "utf8");
+              gradle = gradle.replace(/versionCode\s+\d+/, `versionCode ${runNum}`);
+              gradle = gradle.replace(/versionName\s+"[^"]+"/, `versionName "2.5.${runNum}"`);
+              fs.writeFileSync(gradlePath, gradle, "utf8");
+            }
 
             const resDir = path.join("android", "app", "src", "main", "res");
             const anyDpiDir = path.join(resDir, "mipmap-anydpi-v26");

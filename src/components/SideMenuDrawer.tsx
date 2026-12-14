@@ -20,6 +20,7 @@ import {
 import { LanguageCode, PlatformConfig, UserProfile } from '../types';
 import { TRANSLATIONS } from '../i18n/translations';
 import { PWAInstallButton } from './PWAInstallButton';
+import { useBackHandler } from '../utils/backNavigation';
 
 interface SideMenuDrawerProps {
   open: boolean;
@@ -49,8 +50,14 @@ export function SideMenuDrawer({
   const [subSheet, setSubSheet] = useState<'balance' | 'activity' | 'offline' | 'qr' | null>(null);
   const [config, setConfig] = useState<PlatformConfig>(DEFAULT_PLATFORM_CONFIG);
 
+  useBackHandler(open && subSheet !== null, () => setSubSheet(null), 58);
+  useBackHandler(open && subSheet === null, onClose, 55);
+
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setSubSheet(null);
+      return;
+    }
     return observePlatformConfig(setConfig);
   }, [open]);
 
